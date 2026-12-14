@@ -13,6 +13,9 @@
 const WebSocket = require('ws');
 const EventEmitter = require('events');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
 
 /** По адресу (IP или ws://host:port) определить тип соединения: private/LAN => 'local', иначе 'relay'. */
 function inferConnectionTypeFromAddress(address) {
@@ -55,6 +58,8 @@ class CristallP2PNode extends EventEmitter {
     
     // WebSocket сервер (если мы relay или обычный узел)
     this.server = null;
+    this.extraServers = [];
+    this.extraHttpServers = [];
     
     // WebSocket клиент (подключения к другим узлам)
     this.connections = new Map(); // address -> ws
@@ -138,6 +143,10 @@ class CristallP2PNode extends EventEmitter {
           
           // Запуск heartbeat (проверка живости соединений)
           this.startHeartbeat();
+
+          if (this.isRelayServer) {
+            this.startRelayExtraPorts();
+          }
           
           this.emit('started', { nodeId: this.nodeId, port: this.port });
           resolve();
@@ -150,6 +159,65 @@ class CristallP2PNode extends EventEmitter {
     });
   }
   
+  /**
+   * Дополнительные входы релея. Порт 7777 остаётся открытым соединением ws://.
+   * Порты 443, 8443, 80 и 8080 принимают wss:// и смотрят ту же таблицу узлов.
+   * Если порт занят, он пропускается, остальные продолжают работать.
+   */
+  startRelayExtraPorts() {
+    const certPath = process.env.RELAY_TLS_CERT || path.join(__dirname, 'relay-cert.pem');
+    const keyPath = process.env.RELAY_TLS_KEY || path.join(__dirname, 'relay-key.pem');
+    if (!fs.existsSync(certPath) || !fs.existsSync(keyPath)) {
+      console.error('[P2P] [RELAY] Нет сертификата или ключа, дополнительные порты не открыты');
+      return;
+    }
+
+    let tls;
+    try {
+      tls = {
+        cert: fs.readFileSync(certPath),
+        key: fs.readFileSync(keyPath)
+      };
+    } catch (error) {
+      console.error('[P2P] [RELAY] Не удалось прочитать сертификат:', error.message);
+      return;
+    }
+
+    for (const port of [443, 8443, 80, 8080]) {
+      try {
+        const httpsServer = https.createServer(tls);
+        const wss = new WebSocket.Server({ server: httpsServer });
+        wss.on('connection', (ws, req) => {
+          const address = req.socket.remoteAddress;
+          console.log(`[P2P] ✅ Входящее подключение от ${address}`);
+          console.log(`[P2P] [RELAY] Входящее подключение: IP клиента (req.socket.remoteAddress)=${address} — этот адрес будет передан в handshake_ack как yourRemoteAddress`);
+          this.handleIncomingConnection(ws, address, req);
+        });
+        httpsServer.on('error', (error) => {
+          console.error(`[P2P] [RELAY] Порт ${port} не открыт:`, error.message);
+        });
+        httpsServer.listen(port, () => {
+          console.log(`[P2P] 🌐 Сервер запущен на порту ${port}`);
+        });
+        this.extraServers.push(wss);
+        this.extraHttpServers.push(httpsServer);
+      } catch (error) {
+        console.error(`[P2P] [RELAY] Порт ${port} пропущен:`, error.message);
+      }
+    }
+  }
+
+  closeRelayExtraPorts() {
+    for (const wss of this.extraServers) {
+      try { wss.close(); } catch (_) {}
+    }
+    for (const httpsServer of this.extraHttpServers) {
+      try { httpsServer.close(); } catch (_) {}
+    }
+    this.extraServers = [];
+    this.extraHttpServers = [];
+  }
+
   /**
    * Обработка входящего подключения
    * @param {object} req - запрос сервера (req.socket.remoteAddress, req.socket.remotePort) для сборки адреса пира
@@ -1055,6 +1123,8 @@ class CristallP2PNode extends EventEmitter {
     }
     this.connections.clear();
     
+    this.closeRelayExtraPorts();
+
     // ✅ КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: Корректно закрываем сервер с таймаутом
     if (this.server) {
       return new Promise((resolve) => {

@@ -14,6 +14,7 @@ async function main() {
   
   console.log('✅ Relay Server запущен!');
   console.log(`📡 Локальный порт: ${PORT}`);
+  console.log('📡 Дополнительные порты релея: 443, 8443, 80, 8080 (wss://, если есть сертификат)');
   console.log(`🆔 NodeId: ${relayNode.nodeId}`);
   console.log('');
   console.log('💡 Для публичного доступа открой порт в Codespaces:');
